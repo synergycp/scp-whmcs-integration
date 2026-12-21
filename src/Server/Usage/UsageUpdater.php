@@ -17,6 +17,11 @@ use Scp\Whmcs\Server\Inventory\InventorySynchronizer;
  */
 class UsageUpdater {
   /**
+   * The module name WHMCS stores on a product (tblproducts.servertype).
+   */
+  const MODULE = 'synergycp';
+
+  /**
    * @var LogFactory
    */
   private $log;
@@ -88,31 +93,104 @@ class UsageUpdater {
     return !$fail;
   }
 
+  /**
+   * Only servers linked to this WHMCS install's API integration are requested,
+   * and only services on a product that uses this module are written to. A
+   * billing ID alone is not enough to identify a service: another WHMCS install
+   * sharing the same SynergyCP install can have the same service IDs.
+   */
   private function syncBandwidthUsage() {
     $fail = false;
-    $this->servers->query()->where('integration_id', 'me')->chunk(
+    $skipped = 0;
+    $productIds = $this->moduleProductIds();
+
+    $this->servers->query()->where('billing_integration', 'me')->chunk(
       100,
-      function ($servers) use (&$fail) {
-        $servers->map(
-          function (Server $server) use (&$fail) {
-            if (!$server->billing) {
-              return;
-            }
-            try {
-              $this->updateService($server);
-            } catch (\Exception $exc) {
-              $this->log->activity(
-                'SynergyCP: Usage Update failed: %s',
-                $exc->getMessage()
-              );
-              $fail = true;
-            }
+      function ($servers) use (&$fail, &$skipped, $productIds) {
+        $billed = [];
+        foreach ($servers as $server) {
+          $billing = $server->billing;
+          if ($billing && !empty($billing->id)) {
+            $billed[] = $server;
           }
-        );
+        }
+
+        $serviceIds = $this->moduleServiceIds($billed, $productIds);
+
+        foreach ($billed as $server) {
+          if (!isset($serviceIds[(string) $server->billing->id])) {
+            $skipped++;
+            continue;
+          }
+          try {
+            $this->updateService($server);
+          } catch (\Exception $exc) {
+            $this->log->activity(
+              'SynergyCP: Usage Update failed: %s',
+              $exc->getMessage()
+            );
+            $fail = true;
+          }
+        }
       }
     );
 
+    if ($skipped) {
+      $this->log->activity(
+        'SynergyCP: Usage update skipped %d server(s) whose billing ID does not match a SynergyCP service in this WHMCS',
+        $skipped
+      );
+    }
+
     return $fail;
+  }
+
+  /**
+   * @return int[] IDs of the WHMCS products that use this module.
+   */
+  private function moduleProductIds() {
+    $ids = [];
+    $products = $this->database
+      ->table('tblproducts')
+      ->where('servertype', self::MODULE)
+      ->get(['id']);
+
+    foreach ($products as $product) {
+      $ids[] = $product->id;
+    }
+
+    return $ids;
+  }
+
+  /**
+   * @param Server[] $servers
+   * @param int[]    $productIds
+   *
+   * @return array service IDs (as array keys) that exist in this WHMCS on a
+   *               product that uses this module.
+   */
+  private function moduleServiceIds(array $servers, array $productIds) {
+    if (!$servers || !$productIds) {
+      return [];
+    }
+
+    $billingIds = [];
+    foreach ($servers as $server) {
+      $billingIds[] = $server->billing->id;
+    }
+
+    $services = $this->database
+      ->table('tblhosting')
+      ->whereIn('id', $billingIds)
+      ->whereIn('packageid', $productIds)
+      ->get(['id']);
+
+    $ids = [];
+    foreach ($services as $service) {
+      $ids[(string) $service->id] = true;
+    }
+
+    return $ids;
   }
 
   /**
